@@ -131,6 +131,8 @@ function renderMedia() {
   byId("cue-title").textContent = stop?.title ?? "现场讲解";
   byId("cue-language").textContent = snapshot ? (languageNames[snapshot.language] ?? snapshot.language) +
     (snapshot.language !== session.language ? " · 备用语言" : "") : "";
+  const pinned = snapshot && snapshot.revision !== null && snapshot.revision !== session.pack.revision;
+  byId("cue-revision").textContent = snapshot ? "稿件 v" + snapshot.revision + (pinned ? " · 开播版本，本段播完后更新" : "") : "";
   byId("cue-time").textContent = snapshot ? `${snapshot.offset.toFixed(1)} / ${snapshot.duration.toFixed(1)} 秒` : "0.0 / 0.0 秒";
   const seek = byId("seek");
   seek.disabled = !snapshot;

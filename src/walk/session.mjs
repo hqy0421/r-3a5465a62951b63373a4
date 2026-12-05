@@ -15,6 +15,7 @@ export class Session {
     this.language = pack.primary;
     this.journal = new Journal("");
     this.cursor = null;
+    this.pinnedPack = null;
   }
 
   leg(id = this.cursor?.legId) {
@@ -29,6 +30,17 @@ export class Session {
     return this.pack.stops.find(item => item.id === id);
   }
 
+  // 正在播放的一段钉在开播时的展览包版本上，段内换语言或刷新都继续用该版本的各语轨内容。
+  activeSourcePack() {
+    return this.pinnedPack ?? this.pack;
+  }
+
+  resolveActiveTrack(stopId, language) {
+    const source = this.activeSourcePack();
+    const stop = source.stops.find(item => item.id === stopId);
+    return resolveTrack(stop, language, source.primary);
+  }
+
   record(kind, details = {}) {
     return this.journal.append(kind, {
       exhibitId: this.pack.id, revision: this.pack.revision, layerId: this.layerId, language: this.language,
@@ -40,6 +52,7 @@ export class Session {
     const entry = this.pack.entries.find(item => item.id === entryId);
     if (!entry) throw new Error("找不到入口");
     this.transport.clear();
+    this.pinnedPack = null;
     this.journal = new Journal(this.makeId());
     const { legId, direction } = entry;
     const start = this.place(endpoint(this.leg(legId), direction, false));
@@ -71,7 +84,8 @@ export class Session {
       if (stop.legId !== this.cursor.legId || this.journal.claimed(stop.legId, stop.id) || !pointInside(point, stop)) continue;
       const track = resolveTrack(stop, this.language, this.pack.primary);
       this.record("cue", { stopId: stop.id, title: stop.title, trackLanguage: track.language, at: { x: point.x, y: point.y } });
-      this.transport.load(stop.id, track);
+      this.pinnedPack = this.pack;
+      this.transport.load(stop.id, track, 0, true, this.pack.revision);
     }
   }
 
@@ -96,7 +110,10 @@ export class Session {
     if (language === this.language) return;
     this.language = language;
     const active = this.transport.current;
-    if (active) this.transport.swap(resolveTrack(this.stop(active.stopId), language, this.pack.primary));
+    if (active) {
+      const source = this.activeSourcePack();
+      this.transport.swap(this.resolveActiveTrack(active.stopId, language), source.revision);
+    }
     if (this.cursor) this.record("language", { trackLanguage: this.transport.current?.track.language });
   }
 
@@ -117,14 +134,25 @@ export class Session {
     const active = this.transport.current;
     if (!active || active.started === null || this.transport.position() < active.track.duration) return false;
     this.transport.pause();
-    this.record("heard", { stopId: active.stopId, trackLanguage: active.track.language });
+    this.record("heard", {
+      stopId: active.stopId, trackLanguage: active.track.language, revision: active.revision ?? this.pack.revision,
+    });
     return true;
   }
 
   snapshot() {
+    const media = this.transport.snapshot();
+    let pin = null;
+    if (media && this.pinnedPack) {
+      const pinnedStop = this.pinnedPack.stops.find(item => item.id === media.stopId);
+      if (pinnedStop) {
+        pin = { revision: this.pinnedPack.revision, primary: this.pinnedPack.primary,
+          stopId: media.stopId, tracks: structuredClone(pinnedStop.tracks) };
+      }
+    }
     return { revision: this.pack.revision, bounds: this.pack.bounds, language: this.language, layerId: this.layerId,
       cursor: this.cursor && { ...this.cursor }, runId: this.journal.runId, events: this.journal.events,
-      media: this.transport.snapshot() };
+      media, pin };
   }
 
   restore(saved, { autoplay = false } = {}) {
@@ -139,23 +167,44 @@ export class Session {
         !["walking", "branch", "finished"].includes(current.status) || !inMap(current, this.pack.bounds)) return;
     this.cursor = { ...current };
     if (current.status === "branch" && this.options().length === 0) this.cursor.status = "finished";
-    const cue = this.stop(saved.media?.stopId);
-    if (cue && Number.isFinite(saved.media.offset) && saved.media.duration > 0) {
-      const track = resolveTrack(cue, this.language, this.pack.primary);
-      const offset = saved.media.offset / saved.media.duration * track.duration;
-      this.transport.load(cue.id, track, offset, autoplay && !saved.media.paused);
-    }
+    return this.restoreMedia(saved, autoplay);
+  }
+
+  restoreMedia(saved, autoplay) {
+    const media = saved.media;
+    const cue = this.stop(media?.stopId);
+    if (!cue || !Number.isFinite(media.offset) || media.duration <= 0) return false;
+    const pinned = this.pinnedStopFromSnapshot(saved.pin, media.stopId);
+    const sourcePack = pinned ? { revision: saved.pin.revision, primary: saved.pin.primary, stops: [pinned] } : this.pack;
+    const stop = pinned ?? cue;
+    const track = resolveTrack(stop, this.language, sourcePack.primary);
+    if (!track) return false;
+    const offset = media.offset / media.duration * track.duration;
+    this.pinnedPack = sourcePack;
+    this.transport.load(cue.id, track, offset, autoplay && media.paused === false, sourcePack.revision);
+    return true;
+  }
+
+  pinnedStopFromSnapshot(pin, stopId) {
+    if (!pin || pin.stopId !== stopId || !Number.isSafeInteger(pin.revision) || pin.revision > this.pack.revision ||
+        typeof pin.primary !== "string" || !pin.tracks || typeof pin.tracks !== "object") return null;
+    return { id: stopId, tracks: pin.tracks };
   }
 
   replacePack(pack) {
     if (pack.id !== this.pack.id) throw new Error("需要为另一场馆打开独立走览");
     const saved = this.snapshot();
-    this.transport.clear();
+    const stopId = this.transport.current?.stopId ?? null;
     this.pack = pack;
     this.cursor = null;
     if (!pack.languages.includes(this.language)) this.language = pack.primary;
     if (!pack.layers.some(layer => layer.id === this.layerId)) this.layerId = pack.layers[0].id;
-    this.restore(saved, { autoplay: true });
+    // 先让 restore 按钉住的旧版本恢复正在播放的一段，再记录换包，避免现场来回跳稿。
+    const resumed = this.restore(saved, { autoplay: true });
+    if (stopId && !resumed) {
+      this.pinnedPack = null;
+      this.transport.clear();
+    }
     if (this.journal.runId) this.record("revision", { previousRevision: saved.revision });
   }
 }

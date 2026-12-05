@@ -62,17 +62,20 @@ export class Transport {
     return Math.min(active.track.duration, active.offset + elapsed);
   }
 
-  load(stopId, track, offset = 0, autoplay = true) {
+  load(stopId, track, offset = 0, autoplay = true, revision = null) {
     this.audio?.stop();
-    this.current = { stopId, track, offset: Math.max(0, Math.min(offset, track.duration)), started: null };
+    this.current = {
+      stopId, track, revision,
+      offset: Math.max(0, Math.min(offset, track.duration)), started: null,
+    };
     if (autoplay) this.resume();
   }
 
-  swap(track) {
+  swap(track, revision = this.current?.revision ?? null) {
     if (!this.current) return;
     const { stopId, track: previous, started } = this.current;
     const offset = this.position() / previous.duration * track.duration;
-    this.load(stopId, track, offset, started !== null);
+    this.load(stopId, track, offset, started !== null, revision);
   }
 
   pause() {
@@ -101,7 +104,7 @@ export class Transport {
 
   snapshot() {
     if (!this.current) return null;
-    const { stopId, track, started } = this.current;
-    return { stopId, language: track.language, offset: this.position(), duration: track.duration, paused: started === null };
+    const { stopId, track, started, revision } = this.current;
+    return { stopId, language: track.language, revision, offset: this.position(), duration: track.duration, paused: started === null };
   }
 }
